@@ -3,7 +3,7 @@
 # continuous backup (ADR 0023) and a health check. Runs as a non-root user;
 # the database lives on the /data volume. Configuration and secrets come only
 # from the environment (deploy/.env.example).
-FROM python:3.12-slim-bookworm
+FROM python:3.15-slim-bookworm
 
 ARG LITESTREAM_VERSION=0.5.18
 # SHA-256 of the release tarballs (from the release's checksums), per architecture.
