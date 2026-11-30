@@ -3,7 +3,9 @@ import io
 
 import openpyxl
 
-from test_app_login import login, run_app, no_network  # noqa: F401
+import services
+
+from test_app_login import go, login, run_app, no_network  # noqa: F401
 
 PAYLOAD = '<img src=x onerror="alert(1)">'
 
@@ -33,7 +35,7 @@ def test_dashboard_escapes_stored_values(fresh_db, settings):
     settings(demo="true")
     fresh_db.seed_users(demo=True)
     add_hostile_sample(fresh_db)
-    fresh_db.log_action("kembly", "SAMPLE_CREATED", "Sample Intake", "S-X", PAYLOAD)
+    services.log_event("kembly", "SAMPLE_CREATED", "Sample Intake", "S-X", PAYLOAD)
 
     at = login(run_app(), "admin", "admin123")
     assert_escaped(at)
@@ -45,7 +47,8 @@ def test_sample_tracking_escapes_stored_values(fresh_db, settings):
     add_hostile_sample(fresh_db)
 
     at = login(run_app(), "admin", "admin123")
-    at.sidebar.radio[0].set_value("🔬  Sample Tracking").run()
+    go(at, "Sample Tracking")
+    at.selectbox(key="trk_open").set_value("S-X").run()     # the detail panel is HTML
     assert not at.exception, at.exception
     assert_escaped(at)
 
@@ -72,4 +75,4 @@ def test_excel_export_never_contains_formulas():
     values = {c.value for c in cells}
     assert {formula, "=1+1", "@SUM(A1)", "-2+3"} <= values   # text preserved exactly
     assert -1.5 in values                                     # numbers stay numeric
-    assert wb.sheetnames == ["Samples", "Test Results", "OOS Results"]
+    assert wb.sheetnames == ["Report Info", "Samples", "Test Results", "OOS Results"]

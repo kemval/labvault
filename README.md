@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://img.shields.io/badge/Python-3.10+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
+  <img src="https://img.shields.io/badge/Python-3.11+-3776AB?style=for-the-badge&logo=python&logoColor=white" />
   <img src="https://img.shields.io/badge/Streamlit-1.32+-FF4B4B?style=for-the-badge&logo=streamlit&logoColor=white" />
   <img src="https://img.shields.io/badge/SQLite-3-003B57?style=for-the-badge&logo=sqlite&logoColor=white" />
   <img src="https://img.shields.io/badge/openFDA-API-0059B3?style=for-the-badge&logo=data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIyNCI+PHRleHQgeD0iNCIgeT0iMTgiIGZvbnQtc2l6ZT0iMTYiIGZpbGw9IndoaXRlIj7wn4+bPC90ZXh0Pjwvc3ZnPg==&logoColor=white" />
@@ -85,7 +85,7 @@ I approached this project as if I were building an internal tool for a real phar
 
 3. **Role-Based Access Control** — Admins and lab technicians have different permissions, mirroring real organizational hierarchies in pharma.
 
-4. **Immutable Audit Trail** — Every action (sample creation, status change, result entry, report export) is logged with timestamp, user, and detail. This is a core GxP requirement.
+4. **Append-Only Audit Trail** — Every change (sample creation, status change, result entry), report download and sign-in is logged in the same transaction as the change, with a UTC timestamp, the user, old and new values, and the reason for the change. Database triggers reject edits and deletions of audit rows.
 
 5. **OOS Detection & Alerting** — Results that fall outside specification limits are automatically flagged, appearing on the dashboard as alerts requiring investigation — exactly how real OOS workflows operate.
 
@@ -185,19 +185,37 @@ I approached this project as if I were building an internal tool for a real phar
 - Lab technician assignment from registered users
 
 ### 3. 🔬 Sample Tracking
-- Filterable sample list by status, priority, and free-text search
-- Expandable sample detail cards with full metadata
-- Inline status updates (Pending → In Progress → Completed / Rejected)
-- Analyst reassignment capability
+- Paged sample table (25 per page) filtered, searched and sorted in the database, so the page
+  stays fast at thousands of samples; "Assigned to me" and "Unassigned" views
+- Open one sample at a time for its full metadata, assigned protocol and result review counts
+- Controlled status changes: Pending → In Progress → Completed (every result reviewed, ≥ 1 approved),
+  or → Rejected; only allowed next steps are offered, every change needs a reason, and
+  Rejected/Completed need an explicit confirmation
+- Only the assigned lab tech or an admin can change a sample; techs can claim unassigned samples;
+  reassignment and reopening a Completed/Rejected sample are admin-only
 - Color-coded priority indicators (red = Critical, orange = Major, green = Minor)
 
 ### 4. 📋 Test Result Management
-- **New result entry**: Select sample, choose test type, enter result value, define spec limits
-- **Automatic OOS detection**: Results outside `spec_min`–`spec_max` are flagged as `Fail (OOS)`
-- **Result viewer**: Filterable table with color-coded Pass/Fail styling
+- **New result entry**: Select one of your In Progress samples (any, for admins), choose the test, enter the value — the limits come from the specification for that sample type and test and can't be edited by the analyst
+- **Automatic OOS detection**: Results outside the specification are flagged as `Fail (OOS)`; each result records which specification version judged it
+- **No specification, no numeric result**: entry is blocked until an admin defines one
+- **Second-person review with e-signature**: anyone except the analyst signs each result as approved or rejected, re-entering their password; a rejection needs a reason and the result stays on record but no longer counts. Wrong signature passwords count toward the lockout
+- **Completion needs review**: a sample completes only when every result is signed and at least one is approved
+- **Result viewer**: Filterable table, 100 results per page, newest first, with color-coded Pass/Fail styling and each result's review
 - **10 pre-defined test types**: Potency, Dissolution, pH, Sterility, Particulates, Hardness, Friability, Disintegration, Water Content, Label Review
 
-### 5. 📄 Protocol Management
+### 5. 🔎 OOS Investigations
+- **Every OOS result opens an investigation** automatically, in the same save as the result
+- **Closed only by an admin (QA)**, never on a result they logged, with an e-signature and written findings
+- **The conclusion decides the result's signature**: *assignable laboratory error* → the result can only be rejected (retest); *OOS confirmed* → it can only be approved, so a failure can't be thrown out without QA finding a lab error
+- Investigations can't be deleted, and once closed can't be changed (database triggers)
+
+### 6. 📏 Specifications
+- Acceptance limits per sample type × test (e.g. Tablet × Dissolution ≥ 80 %), visible to everyone
+- Admin-only maintenance; every change is versioned and audited with old value, new value and reason
+- Demo instances start with defaults matching the demo data; secure instances start empty, for QA to define
+
+### 7. 📄 Protocol Management
 - **5 pre-seeded GxP protocols** based on real USP/ICH standards:
   - Dissolution Testing (USP Apparatus II, USP ⟨711⟩)
   - Potency Assay (HPLC Method)
@@ -208,24 +226,45 @@ I approached this project as if I were building an internal tool for a real phar
 - Admin-only protocol creation
 - Linked to sample types for contextual relevance
 
-### 6. 📈 Report Generation
-- **Excel export** (.xlsx) with 3 sheets: Samples, Test Results, OOS-Only
-- **PDF export** (.pdf) with formatted tables, headers, and OOS highlights
+### 8. 📈 Report Generation
+- **Excel export** (.xlsx) with 4 sheets: Report Info (filters, author, UTC time, counts), Samples,
+  Test Results (with review and investigation outcome), OOS Results
+- **PDF export** (.pdf) with every filtered sample and OOS result (tables continue across pages),
+  what the report covers and who generated it, and "Page x of y" on every page
+- **OOS counts** (ADR 0019): each OOS result is *confirmed*, *under investigation*,
+  *not investigated* (recorded before investigations existed) or *invalidated* by a laboratory
+  error. Headline OOS totals — here, on the dashboard and the admin panel — leave out the
+  invalidated ones, which are still listed
+- **Monthly trend** of results tested and OOS counted, for the selected samples
 - **Filterable exports**: Choose which statuses and priorities to include
-- Audit-logged: Every export is recorded in the audit trail
+- Audit-logged: every download is recorded in the audit trail
 
-### 7. 🕵️ Audit Trail (GxP Compliance)
-- **Immutable log** of every system action
-- Captured fields: Timestamp, User, Action, Module, Target ID, Detail
-- Filterable by user and action type
+### 9. 🕵️ Audit Trail
+- **Append-only log**: database triggers reject UPDATE and DELETE on audit rows
+- Captured fields: Timestamp (UTC), User, Action, Module, Target ID, Old Value, New Value, Reason, Detail
+- Status and assignment changes require a reason
+- Sign-ins, failed sign-ins and sign-outs are recorded
+- Filterable by user and action type; paged, so every entry is reachable
 - Color-coded action types for rapid scanning
-- Supports up to 500 entries per view with scroll
 
-### 8. ⚙️ Admin Panel
+### 10. ⚙️ Admin Panel
 - System overview with key metrics
-- Registered user list with role badges
-- Default credential reference
+- Account table: role, active/disabled, lockout and forced-password-change state
+- User management (ADR 0017): create accounts with a temporary password, reset passwords,
+  unlock locked accounts, disable/enable, change roles. Each change needs a reason and is
+  audited; accounts are disabled, never deleted; an admin can't change their own account;
+  disabling (or promoting) a tech with open samples is refused until they're reassigned
+- **My Account** page for every user to change their own password; a temporary password
+  must be changed before anything else
+- Default credential reference (demo mode)
 - FDA import statistics
+
+### 11. ♿ Accessibility (WCAG 2.2 AA)
+- Every page has its own URL; navigation titles are plain text with icons that screen readers skip
+- Press Enter to sign in
+- All custom text colours are at least 4.5:1 contrast, checked by `tests/test_accessibility.py`
+- Theme and navy sidebar come from `.streamlit/config.toml`, so Streamlit's alerts and focus
+  rings keep their own readable colours
 
 ---
 
@@ -234,12 +273,12 @@ I approached this project as if I were building an internal tool for a real phar
 | Layer | Technology | Why I Chose It |
 |---|---|---|
 | **Frontend** | Streamlit 1.32+ | Rapid prototyping with Python-native UI; ideal for data-heavy applications in regulated environments |
-| **Backend** | Python 3.10+ | Industry standard for scientific computing, data pipelines, and lab automation |
+| **Backend** | Python 3.11+ | Industry standard for scientific computing, data pipelines, and lab automation |
 | **Database** | SQLite 3 | Zero-config, file-based, ACID-compliant; suitable for single-site LIMS |
 | **External API** | openFDA Drug Enforcement | Real-world regulatory data source maintained by the U.S. FDA |
 | **PDF Generation** | ReportLab | Professional-grade PDF output used in pharma document management |
 | **Excel Export** | openpyxl + pandas | Multi-sheet workbook generation for QA/QC report distribution |
-| **Auth** | SHA-256 hashing | Demonstration of password hashing principles (production would use bcrypt/argon2) |
+| **Auth** | Salted scrypt (stdlib), lockout, idle timeout | OWASP-recommended hashing with no compiled dependency; 5 failures lock an account for 15 min; 30 min idle signs out (ADR 0013) |
 | **Styling** | Custom CSS | Hand-crafted UI matching pharmaceutical industry aesthetics |
 
 ---
@@ -369,24 +408,24 @@ While LabVault is a prototype, it was designed with pharmaceutical regulatory aw
 
 | GxP Principle | LabVault Implementation |
 |---|---|
-| **Data Integrity (ALCOA+)** | Audit trail captures every action with timestamp, user, and detail |
+| **Data Integrity (ALCOA+)** | Each change and its audit row are saved in one transaction, with old value, new value and reason |
 | **Attributable** | Every test result, status change, and sample creation is linked to a specific user |
 | **Legible** | Structured data storage in normalized SQLite tables |
-| **Contemporaneous** | Timestamps automatically recorded at the moment of action |
-| **Original** | Audit trail is append-only (INSERT only, no UPDATE/DELETE) |
+| **Contemporaneous** | UTC timestamps recorded at the moment of action |
+| **Original** | Audit trail is append-only, enforced by database triggers |
 | **Accurate** | OOS detection uses defined specification limits, not manual judgment |
-| **21 CFR Part 11** | User authentication, audit trail, role-based access (electronic records) |
+| **21 CFR Part 11** | User authentication, audit trail, role-based access, e-signatures with signer, time and meaning (§11.50, §11.200) |
 | **EU Annex 11** | Computerized systems validation awareness in design |
 
 ### What Would Be Needed for Production
 
-- [ ] Password hashing upgrade (bcrypt/argon2 instead of SHA-256)
-- [ ] Electronic signatures for result approval workflows
+- [x] Password hashing upgrade (salted scrypt instead of SHA-256)
+- [x] Electronic signatures for result approval workflows
 - [ ] Database migration to PostgreSQL for multi-user concurrency
 - [ ] TLS/HTTPS enforcement
 - [ ] Formal IQ/OQ/PQ validation documentation
 - [ ] Backup and disaster recovery procedures
-- [ ] User session timeout and lockout policies
+- [x] User session timeout and lockout policies
 
 ---
 
@@ -394,7 +433,7 @@ While LabVault is a prototype, it was designed with pharmaceutical regulatory aw
 
 ### Prerequisites
 
-- **Python 3.10+** installed
+- **Python 3.12** (pinned in `.python-version`; 3.11 is also tested in CI)
 - **pip** package manager
 - Internet connection (for initial FDA data import)
 
@@ -410,8 +449,8 @@ python -m venv venv
 source venv/bin/activate        # macOS / Linux
 # venv\Scripts\activate         # Windows
 
-# 3. Install dependencies
-pip install -r requirements.txt
+# 3. Install the locked dependencies (exact versions, hash-checked)
+pip install --require-hashes -r requirements.txt
 
 # 4. Run the application (demo mode — see Configuration below)
 LABVAULT_DEMO_MODE=true streamlit run app.py
@@ -435,9 +474,19 @@ Settings are read from environment variables or `.streamlit/secrets.toml`.
 |---|---|
 | `LABVAULT_DEMO_MODE=true` | Demo mode: seeds the public demo accounts below and shows their credentials on the login screen |
 | `LABVAULT_ADMIN_PASSWORD` | Secure mode (the default): password for the initial `admin` account, at least 12 characters. Used only when no users exist yet |
+| `LABVAULT_DB_PATH` | Environment only. The SQLite database file (default `./labvault.db`); in production, a file on a persistent volume |
+| `LITESTREAM_REPLICA_URL` | Environment only. The object-storage replica that `deploy/start.sh` streams the database to (ADR 0023) |
 
 With neither setting, the app stops with a configuration error and does not create any accounts.
-In secure mode it also refuses to start on a database that still contains demo passwords.
+In secure mode it also refuses to start on a database that still contains demo passwords or
+any simulated data. Secure instances start empty: the FDA import, which invents the test
+results, is available only in demo mode (ADR 0026). The production Docker image sets
+`LABVAULT_BUILD=production`, which makes demo mode impossible: started as a demo, it exits at
+start-up.
+
+After the first start, manage accounts on the **Admin** page (ADR 0017). Keep at least two
+admin accounts: an admin can't reset or unlock their own account, so a sole admin who loses
+their password can only be recovered by editing the database.
 
 ### Demo Credentials (demo mode only)
 
@@ -448,18 +497,109 @@ In secure mode it also refuses to start on a database that still contains demo p
 | Lab Technician | `carlos` | `lab2024` |
 | Lab Technician | `maria` | `lab2024` |
 
-### Backups
+### Production deployment
 
-Use `scripts/backup_db.py` for verified online backups and safe restores. See the
-[backup & restore runbook](docs/operations/backup-restore.md). On Streamlit Community
-Cloud the app's disk is not durable, so treat that instance as disposable demo data.
+Production runs as one Docker image (the app, Litestream and a health check) behind Caddy
+for automatic HTTPS, on one VM with Docker Compose. A free setup is possible: a Google Cloud
+e2-micro VM and a Cloudflare R2 bucket. Every pull request builds the image and runs
+`deploy/smoke_test.sh`. It starts the container, writes data, destroys the container and
+its volume, and checks that a new container restores the data. Merges to `main` publish
+`ghcr.io/kemval/labvault`, and deploy once a server is configured; to redeploy by hand, run
+`gh workflow run Container`. Server setup, CI secrets and rollback are in the
+[deployment runbook](docs/operations/deployment.md) (ADR 0024).
+
+```bash
+docker build -t labvault:dev . && sh deploy/smoke_test.sh labvault:dev
+```
+
+### Durable storage and backups
+
+**Production:** run `deploy/start.sh` on a host with a persistent disk. Litestream streams
+every committed change to S3-compatible storage about once a second, keeps 30 days of
+point-in-time history, and restores automatically onto a new, empty disk. Setup, restore
+and the quarterly restore drill (`python scripts/backup_db.py check <restored file>`) are
+in the [durable storage runbook](docs/operations/durable-storage.md) (ADR 0023). The Admin
+page shows whether continuous backup is configured.
+
+`scripts/backup_db.py` also makes verified online file backups
+([runbook](docs/operations/backup-restore.md)). On Streamlit Community Cloud the disk is not
+durable, so that instance is disposable demo data.
 
 ### Running Tests
 
 ```bash
-pip install -r requirements-dev.txt
+pip install --require-hashes -r requirements-dev.txt
 python -m pytest
+ruff check .
 ```
+
+### Performance
+
+```bash
+python scripts/benchmark.py              # 10,000 samples; fails if any page takes > 1 s
+python scripts/benchmark.py --samples 50000 --budget 2
+```
+
+The benchmark builds a throwaway database (never `labvault.db`), signs in and renders every
+page from a cold cache. Large lists are paged in SQL and report totals are SQL aggregates, so
+pages stay well under 100 ms at 10,000 samples (ADR 0020). A test fails if the Test Results
+page's query count grows with the number of samples.
+
+### Validation (draft)
+
+`docs/validation/` holds a **draft** GxP validation package, which is not an executed validation (ADR 0027):
+- the requirements specification, the risk assessment (GAMP 5) and the traceability matrix, all generated from `docs/validation/requirements.toml` by `python scripts/traceability.py`. CI fails if a requirement has no test or a document is out of date;
+- [the validation plan](docs/validation/validation-plan.md), which lists what a regulated lab must still do (IQ/OQ/PQ, SOPs, approvals) and the known gaps.
+
+## Errors and logs
+
+Users never see exception text or tracebacks. An unexpected error shows a plain message with
+a short reference, for example *"The PDF report could not be built. … reference: **3f9c1a2b**"*.
+The server log has the traceback under the same reference, as one JSON object per line on
+stderr (Streamlit Cloud: **Manage app → Logs**):
+
+```bash
+streamlit run app.py 2> labvault.log
+grep 3f9c1a2b labvault.log      # message, user, context and traceback
+```
+
+`.streamlit/config.toml` sets `client.showErrorDetails = "none"` for anything that escapes the
+app's own handler (ADR 0021). In tests, any error LabVault logs fails the test unless it is
+marked `@pytest.mark.logs_errors`.
+
+**Alerts (ADR 0025):** with `LABVAULT_ALERT_URL` set to an ntfy topic, each logged error is
+also pushed to the owner's phone. The push holds the message and reference only, and is
+rate-limited. An external uptime monitor and a Healthchecks.io backup heartbeat (Litestream's
+`heartbeat-url`) cover a down site and stopped backups. Setup is in the
+[monitoring runbook](docs/operations/monitoring.md); test it with
+`python scripts/send_test_alert.py`.
+
+CI (`.github/workflows/ci.yml`) runs ruff, the test suite on Python 3.11 and 3.12 and a
+lock-file freshness check on every pull request, all from the hashed lock files. The dependency
+audit (`.github/workflows/dependency-audit.yml`) runs on every pull request and weekly.
+
+### Dependencies
+
+`requirements.in` / `requirements-dev.in` hold the allowed version ranges; `requirements.txt` /
+`requirements-dev.txt` are generated universal locks (one file for macOS, Linux and Windows, Python 3.11+) with exact
+versions and hashes (see ADR 0010).
+Streamlit Cloud installs `requirements.txt`. To add or upgrade a package:
+
+```bash
+# edit requirements.in (or requirements-dev.in), then regenerate both locks:
+uv pip compile --universal --generate-hashes --python-version 3.11 requirements.in -o requirements.txt
+uv pip compile --universal --generate-hashes --python-version 3.11 requirements-dev.in -o requirements-dev.txt
+# upgrade within the ranges: add --upgrade (or --upgrade-package NAME)
+```
+
+Dependabot proposes weekly updates as pull requests, which CI tests before anything is merged.
+Dependabot alerts and security updates are on as well.
+
+**Vulnerabilities (ADR 0022):** `pip-audit` checks both locks on every pull request and every
+Monday, and any known vulnerability fails it. An advisory with no fix can be excepted for at
+most 30 days in `.github/audit-exceptions.txt`, with a reason; after that date the audit fails
+again. Run it locally with `python scripts/audit_deps.py`. The full policy, with response
+times, is in [docs/operations/dependency-policy.md](docs/operations/dependency-policy.md).
 
 ---
 
@@ -468,19 +608,39 @@ python -m pytest
 ```
 labvault/
 ├── app.py                  # Main entry point — auth, routing, global styles
-├── db.py                   # Database layer — schema, CRUD, auth, audit logging
-├── seed.py                 # FDA API integration — data fetching & test simulation
-├── requirements.txt        # Python dependencies
+├── config.py               # Deployment settings (demo vs. secure mode)
+├── logs.py                 # JSON logging to stderr; error references for user messages
+├── alerts.py               # Rate-limited ntfy push alerts for logged errors
+├── domain.py               # Statuses, priorities, roles… defined once (must match the DB rules)
+├── services.py             # Use cases: every data change + its audit row in one transaction
+├── db.py                   # Cached reads for the views (the only Streamlit-aware data module)
+├── seed.py                 # openFDA fetch + test-result simulation (pure, no database)
+├── repo/                   # Streamlit-free persistence: SQLite connection, schema +
+│   │                       #   migrations, users, samples, results, protocols, audit, FDA batch
+│   └── ...
+├── Dockerfile              # Production image: app + Litestream + health check
+├── deploy/                 # start.sh, litestream.yml, compose.yaml + Caddyfile, smoke_test.sh
+├── scripts/                # backup_db.py, benchmark.py, audit_deps.py, dedupe_simulated_results.py
+├── docs/                   # adr/ (architecture decisions), operations/ (runbooks)
+├── tests/                  # pytest + Streamlit AppTest suite
+├── requirements.in         # Allowed version ranges (edit these)
+├── requirements.txt        # Generated lock: exact versions + hashes (Streamlit Cloud installs this)
+├── requirements-dev.*      # Same for test/lint tools, constrained to the runtime lock
+├── .python-version         # Python 3.12
 ├── views/
 │   ├── __init__.py         # Package marker
+│   ├── ui.py               # Shared rendering helpers (HTML escaping, SIMULATED labels)
 │   ├── dashboard.py        # KPI dashboard with charts, OOS alerts, activity feed
 │   ├── sample_intake.py    # Manual sample registration form
-│   ├── sample_tracking.py  # Sample list with filters, status updates, reassignment
+│   ├── sample_tracking.py  # Paged sample table, detail panel, status updates, reassignment
 │   ├── test_results.py     # Test result entry & OOS-flagged result viewer
 │   ├── protocols.py        # GxP protocol viewer & creator
+│   ├── specifications.py   # Acceptance limits per sample type × test (admin-maintained)
+│   ├── investigations.py   # OOS investigations, closed by an admin with an e-signature
 │   ├── reports.py          # PDF/Excel report generation with filters
-│   ├── audit_trail.py      # Immutable action log with color-coded entries
-│   └── admin.py            # System overview & user management
+│   ├── audit_trail.py      # Append-only audit log, filtered and paged
+│   ├── admin.py            # System overview & account management
+│   └── account.py          # Change your own password
 ├── README.md               # This file
 ├── LICENSE                 # MIT License
 └── .gitignore              # Git ignore rules
@@ -497,7 +657,7 @@ The login screen provides secure access with role-based authentication. Demo cre
 The dashboard presents a real-time overview of laboratory operations: total samples, pending/in-progress/completed counts, OOS alerts, recent samples with priority badges, and the latest audit trail entries.
 
 ### Sample Tracking
-The tracking module allows filtering by status, priority, and free-text search. Each sample expands to show full metadata and provides inline status/assignee updates.
+The tracking module shows a paged table filtered by status, priority, assignee and free-text search, with a choice of sort order. Opening a sample shows its full metadata and protocol next to the status/assignee update form.
 
 ### Test Results
 The results module features dual tabs: one for logging new test results with automatic OOS detection, and another for viewing all results with color-coded Pass/Fail indicators.
@@ -553,7 +713,7 @@ This project demonstrates competencies directly aligned with AbbVie's internship
 
 If I were to continue developing LabVault into a production system, the roadmap would include:
 
-1. **Electronic Signatures** — Dual approval workflow for test results (analyst + reviewer)
+1. ~~**Electronic Signatures**~~ — done: second-person review with e-signature (ADR 0014)
 2. **CAPA Module** — Corrective and Preventive Action tracking linked to OOS results
 3. **Stability Studies** — Time-based testing with shelf-life predictions
 4. **Instrument Integration** — Direct data import from HPLC, UV-Vis, pH meters

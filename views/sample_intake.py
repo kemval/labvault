@@ -3,18 +3,15 @@ pages/sample_intake.py — Register new samples manually
 """
 
 import streamlit as st
+from domain import PRIORITIES, RECALL_CLASSES, SAMPLE_TYPES
 from datetime import date
-from db import insert_sample, get_all_protocols, get_lab_techs, log_action
-import uuid
+from db import get_all_protocols, get_lab_techs
+from views.ui import UNASSIGNED, page_header
+import services
 
 
 def show():
-    st.markdown("""
-        <div class="lv-header">
-            <div><h1>🧫 Sample Intake</h1>
-            <span>Register a new sample for laboratory testing</span></div>
-        </div>
-    """, unsafe_allow_html=True)
+    page_header("🧫 Sample Intake", "Register a new sample for laboratory testing")
 
     user      = st.session_state.user
     protocols = get_all_protocols()
@@ -30,13 +27,13 @@ def show():
             product_name = st.text_input("Product Name *", placeholder="e.g. Metformin HCl Tablets 500mg")
             manufacturer = st.text_input("Manufacturer / Source *", placeholder="e.g. Sun Pharmaceutical")
             lot_number   = st.text_input("Lot Number", placeholder="e.g. AB1234")
-            sample_type  = st.selectbox("Sample Type", ["Tablet", "Capsule", "Injectable", "Liquid", "Topical", "Powder"])
+            sample_type  = st.selectbox("Sample Type", SAMPLE_TYPES)
 
         with c2:
-            recall_class    = st.selectbox("Classification", ["Class I", "Class II", "Class III"])
-            priority        = st.selectbox("Priority", ["Critical", "Major", "Minor"])
+            recall_class    = st.selectbox("Classification", RECALL_CLASSES)
+            priority        = st.selectbox("Priority", PRIORITIES)
             collection_date = st.date_input("Collection Date", value=date.today())
-            assigned_to     = st.selectbox("Assign To", techs if techs else ["kembly"])
+            assigned_to     = st.selectbox("Assign To", [UNASSIGNED] + techs)
 
         reason = st.text_area("Reason for Testing / Nonconformance", placeholder="Describe the reason this sample was submitted for testing...")
         proto_choice = st.selectbox("Assign Protocol", ["None"] + list(proto_options.keys()))
@@ -49,11 +46,10 @@ def show():
             st.error("Product name and manufacturer are required.")
             return
 
-        sample_id = f"LV-{uuid.uuid4().hex[:8].upper()}"
         proto_id  = proto_options.get(proto_choice) if proto_choice != "None" else None
 
-        insert_sample({
-            "sample_id":         sample_id,
+        # One transaction: the sample and its SAMPLE_CREATED audit row.
+        sample_id = services.register_sample({
             "product_name":      product_name,
             "lot_number":        lot_number,
             "manufacturer":      manufacturer,
@@ -62,15 +58,14 @@ def show():
             "priority":          priority,
             "reason_for_recall": reason,
             "collection_date":   collection_date.strftime("%Y-%m-%d"),
-            "status":            "Pending",
-            "assigned_to":       assigned_to,
+            "assigned_to":       None if assigned_to == UNASSIGNED else assigned_to,
             "protocol_id":       proto_id,
             "notes":             notes,
-            "source":            "Manual",
-        })
-
-        log_action(user["username"], "SAMPLE_CREATED", "Sample Intake",
-                   sample_id, f"Registered: {product_name} | {manufacturer}")
+        }, user["username"])
 
         st.success(f"✅ Sample **{sample_id}** registered successfully and assigned to **{assigned_to}**.")
         st.info(f"Priority: **{priority}** | Classification: **{recall_class}** | Status: **Pending**")
+
+
+if __name__ == "__main__":     # run as a page by st.navigation (views/navigation.py)
+    show()

@@ -4,11 +4,24 @@ Handles login, session state, navigation, and first-run database seeding.
 Run with: streamlit run app.py
 """
 
+import time
+
 import streamlit as st
+from domain import (LOCKOUT_MINUTES, MAX_FAILED_LOGINS, ROLE_ADMIN, ROLE_LAB_TECH,
+                    SESSION_IDLE_MINUTES)
 from config import ConfigError, demo_mode, admin_password
-from db import (init_db, seed_users, seed_protocols, authenticate, sample_exists,
-                count_simulated, DEMO_USERS)
-from seed import seed_from_fda
+from db import sample_exists, count_simulated, clear_user_caches
+from repo.protocols import seed_protocols
+from repo.samples import refuse_simulated_data
+from repo.specifications import seed_specifications
+from repo.schema import init_db
+from repo.users import DEMO_USERS, seed_users, session_account
+import services
+from logs import configure as configure_logging
+from views.navigation import pages_for
+from views.ui import show_error
+
+configure_logging()
 
 # ─────────────────────────────────────────────
 # PAGE CONFIG — must be first Streamlit call
@@ -33,17 +46,9 @@ st.set_page_config(
 # default theme too hard.
 st.markdown("""
 <style>
-    /* Sidebar — deep navy background so it feels like a proper app, not a prototype */
-    [data-testid="stSidebar"] {
-        background-color: #0f2942;
-    }
-    [data-testid="stSidebar"] * {
-        color: #e8f0fe !important;
-    }
-    [data-testid="stSidebar"] .stRadio label {
-        font-size: 15px;
-        padding: 6px 0;
-    }
+    /* Sidebar colours come from .streamlit/config.toml ([theme.sidebar]), not
+       CSS: an override of every element also recoloured alerts and focus
+       rings (audit U5/U6). */
 
     /* Top header bar — gradient from dark navy to a slightly lighter blue.
        The 90deg angle gives it a clean left-to-right sweep. */
@@ -63,7 +68,9 @@ st.markdown("""
         font-weight: 700;
         letter-spacing: 1px;
     }
-    .lv-header span {
+    /* A class, not ".lv-header span": Streamlit wraps heading text in a span,
+       which that selector also shrank and dimmed. */
+    .lv-header .lv-subtitle {
         font-size: 16px;
         opacity: 0.75;   /* subtle — it's a subtitle, not a headline */
     }
@@ -88,16 +95,16 @@ st.markdown("""
         font-size: 12px;
         font-weight: 600;
     }
-    /* Each badge pair uses a very light background with a saturated text color —
-       high contrast without being visually overwhelming */
-    .badge-pending    { background:#fff3e0; color:#e65100; }
+    /* Each badge pair uses a very light background with a saturated text color;
+       every pair is at least 4.5:1 (WCAG AA), checked by tests/test_accessibility.py */
+    .badge-pending    { background:#fff3e0; color:#bf360c; }
     .badge-progress   { background:#e3f2fd; color:#1565c0; }
     .badge-completed  { background:#e8f5e9; color:#2e7d32; }
     .badge-rejected   { background:#fce4ec; color:#c62828; }
     .badge-pass       { background:#e8f5e9; color:#2e7d32; }
     .badge-fail       { background:#fce4ec; color:#c62828; }
     .badge-critical   { background:#fce4ec; color:#c62828; }
-    .badge-major      { background:#fff3e0; color:#e65100; }
+    .badge-major      { background:#fff3e0; color:#bf360c; }
     .badge-minor      { background:#e8f5e9; color:#2e7d32; }
     .badge-sim        { background:#ede7f6; color:#4527a0; }  /* demo data marker */
 
@@ -163,12 +170,23 @@ def setup():
     init_db()        # creates all tables and indexes if they don't exist yet
     seed_users(demo=demo_mode(), admin_password=admin_password())
     seed_protocols() # loads the standard GxP protocols (Dissolution, Potency, etc.)
+    if demo_mode():
+        # Acceptance limits are a QA decision: only demo instances get defaults.
+        seed_specifications()
+    else:
+        # Demo data never becomes production data (ADR 0026).
+        refuse_simulated_data()
+    clear_user_caches()
     return True
 
 try:
     setup()
 except ConfigError as e:
+    # Our own message, written to tell the operator what to set.
     st.error(f"LabVault is not configured correctly: {e}")
+    st.stop()
+except Exception:
+    show_error("LabVault could not start.")
     st.stop()
 
 
@@ -184,8 +202,6 @@ if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
 if "user" not in st.session_state:
     st.session_state.user = None
-if "page" not in st.session_state:
-    st.session_state.page = "Dashboard"
 if "auto_import_attempted" not in st.session_state:
     # The first-login FDA auto-import runs at most once per session —
     # success or failure — so a down API can't block every rerun.
@@ -200,13 +216,14 @@ def show_login():
     # The login logo/title is rendered as raw HTML so we can center it
     # the way we want — Streamlit's built-in layout doesn't give us
     # the same level of control for this kind of centered card design.
-    st.markdown("""
+    demo_line = ("<br>Sample data: real FDA recalls with simulated lab results"
+                 if demo_mode() else "")
+    st.markdown(f"""
         <div class="login-container">
-            <div class="login-logo">🧪</div>
+            <div class="login-logo" aria-hidden="true">🧪</div>
             <div class="login-title">LabVault</div>
             <div class="login-subtitle">
-                Pharmaceutical Lab Management System<br>
-                Sample data: real FDA recalls with simulated lab results
+                Pharmaceutical Lab Management System{demo_line}
             </div>
         </div>
     """, unsafe_allow_html=True)
@@ -215,27 +232,42 @@ def show_login():
     # wider than the flanking empty columns — a clean way to center content.
     col1, col2, col3 = st.columns([1, 1.2, 1])
     with col2:
-        st.markdown("#### Sign in to your account")
-        username = st.text_input("Username", placeholder="e.g. admin")
-        password = st.text_input("Password", type="password", placeholder="••••••••")
+        if st.session_state.pop("timed_out", False):
+            st.info(f"You were signed out after {SESSION_IDLE_MINUTES} minutes without "
+                    "activity. Sign in again to continue.")
+        if st.session_state.pop("account_disabled", False):
+            st.warning("You were signed out because your account was disabled. "
+                       "Contact an administrator.")
+        # A form, so pressing Enter in either field signs in (audit U1).
+        with st.form("login"):
+            st.markdown("#### Sign in to your account")
+            username = st.text_input("Username", placeholder="e.g. admin",
+                                     autocomplete="username")
+            password = st.text_input("Password", type="password", placeholder="••••••••",
+                                     autocomplete="current-password")
+            submitted = st.form_submit_button("Sign In", width="stretch", type="primary")
 
-        if st.button("Sign In", use_container_width=True, type="primary"):
-            # authenticate() checks the hashed password in the DB —
+        if submitted:
+            # sign_in() checks the hashed password and audits the attempt —
             # returns a user dict on success, None on failure.
-            user = authenticate(username, password)
+            user = services.sign_in(username, password)
             if user:
                 st.session_state.logged_in = True
                 st.session_state.user = user
+                st.session_state.last_activity = time.time()
                 st.rerun()   # rerun triggers the main logic to show the app
             else:
-                st.error("Invalid username or password.")
+                # One message for every failure, so it can't reveal which
+                # accounts exist or are locked (ADR 0013).
+                st.error(f"Invalid username or password. After {MAX_FAILED_LOGINS} failed "
+                         f"attempts an account is locked for {LOCKOUT_MINUTES} minutes.")
 
         # Demo credentials are public by design, so they are shown only on
         # demo instances — never on a secure deployment.
         if demo_mode():
             st.markdown("---")
-            admin_user = next(u for u in DEMO_USERS if u[2] == "admin")
-            tech_user  = next(u for u in DEMO_USERS if u[2] == "lab_tech")
+            admin_user = next(u for u in DEMO_USERS if u[2] == ROLE_ADMIN)
+            tech_user  = next(u for u in DEMO_USERS if u[2] == ROLE_LAB_TECH)
             st.caption(
                 f"Demo instance — Admin: `{admin_user[0]}` / `{admin_user[1]}`  |  "
                 f"Lab Tech: `{tech_user[0]}` / `{tech_user[1]}`"
@@ -251,44 +283,20 @@ def show_sidebar():
     role = user["role"]
 
     with st.sidebar:
-        st.markdown("### 🧪 LabVault")
+        st.markdown("### LabVault")
         # Show the username and role — replace underscores so "lab_tech" reads as "Lab Tech"
         st.markdown(f"**{user['username']}** · *{role.replace('_', ' ').title()}*")
         st.markdown("---")
 
-        # List of navigation pages — emoji prefix is decorative, stripped before routing
-        pages = [
-            "📊  Dashboard",
-            "🧫  Sample Intake",
-            "🔬  Sample Tracking",
-            "📋  Test Results",
-            "📄  Protocols",
-            "📈  Reports",
-            "🕵️  Audit Trail",
-        ]
-
-        # Admin-only page — lab techs don't need to see user management
-        if role == "admin":
-            pages.append("⚙️  Admin")
-
-        choice = st.radio("Navigation", pages, label_visibility="collapsed")
-
-        # Strip the emoji prefix (and the double-space after it) to get
-        # a clean page name like "Dashboard" or "Sample Intake"
-        clean = choice.split("  ", 1)[-1].strip()
-        st.session_state.page = clean
-
-        st.markdown("---")
-
-        # FDA data import — only admins should be able to trigger a bulk import
-        if role == "admin":
+        # FDA demo import: admins on demo instances only (ADR 0026)
+        if role == ROLE_ADMIN and demo_mode():
             st.markdown("**Data Management**")
             if not sample_exists():
                 # Let the admin know the DB is empty so they're not confused
                 st.warning("No samples yet. Import FDA data.")
-            if st.button("🔄 Import FDA Data", use_container_width=True):
+            if st.button("🔄 Import FDA Data", width="stretch"):
                 with st.spinner("Fetching real FDA recall records..."):
-                    result = seed_from_fda(limit=100)
+                    result = services.import_fda(limit=100, user=user["username"])
                 if result["success"]:
                     st.success(f"✅ Imported {result['count']} new samples "
                                f"({result['already_present']} already present)")
@@ -298,86 +306,132 @@ def show_sidebar():
             st.markdown("---")
 
         # Sign out clears session state and forces a rerun back to the login screen
-        if st.button("Sign Out", use_container_width=True):
-            st.session_state.logged_in = False
-            st.session_state.user = None
-            st.rerun()
+        sign_out_button()
 
 
 # ─────────────────────────────────────────────
 # PAGE ROUTER
 # ─────────────────────────────────────────────
 
-def route():
+def navigation():
     """
-    Looks at session_state.page and loads the matching view module.
-    Each view is imported lazily so we don't load everything upfront —
-    only the page the user actually navigates to gets imported.
+    Register the pages this user may open (st.navigation draws them in the
+    sidebar, each with its own URL) and return the selected one.
     """
-    page = st.session_state.page
-
-    if page == "Dashboard":
-        from views.dashboard import show
-        show()
-    elif page == "Sample Intake":
-        from views.sample_intake import show
-        show()
-    elif page == "Sample Tracking":
-        from views.sample_tracking import show
-        show()
-    elif page == "Test Results":
-        from views.test_results import show
-        show()
-    elif page == "Protocols":
-        from views.protocols import show
-        show()
-    elif page == "Reports":
-        from views.reports import show
-        show()
-    elif page == "Audit Trail":
-        from views.audit_trail import show
-        show()
-    elif page == "Admin":
-        from views.admin import show
-        show()
+    pages = [st.Page(path, title=title, icon=icon, default=(i == 0))
+             for i, (title, path, icon, _) in enumerate(pages_for(st.session_state.user["role"]))]
+    return st.navigation(pages)
 
 
 # ─────────────────────────────────────────────
 # MAIN
 # ─────────────────────────────────────────────
 
-if not st.session_state.logged_in:
-    # Not logged in yet — show the login screen and stop here
-    show_login()
-else:
-    show_sidebar()
+def end_idle_session():
+    """
+    Sign out a session idle for longer than SESSION_IDLE_MINUTES (audit H6).
+    Streamlit only reruns on interaction, so this runs on the first action
+    after the idle period, which is then refused.
+    """
+    now = time.time()
+    if now - st.session_state.get("last_activity", now) > SESSION_IDLE_MINUTES * 60:
+        services.sign_out(st.session_state.user["username"], idle=True)
+        st.session_state.logged_in = False
+        st.session_state.user = None
+        st.session_state.timed_out = True
+    st.session_state.last_activity = now
 
-    # On the very first login, if the DB is completely empty, kick off
-    # the FDA import automatically so the user sees real data right away
-    # instead of a blank dashboard. It is attempted once per session; with
-    # only_if_empty=True, a session that loses the race to another one's
-    # import becomes a no-op instead of importing a second batch.
-    if not st.session_state.auto_import_attempted and not sample_exists():
-        st.session_state.auto_import_attempted = True
-        with st.spinner("🔬 First launch — importing real FDA pharmaceutical data..."):
-            result = seed_from_fda(limit=100, only_if_empty=True)
-        if result["success"]:
-            st.success(f"✅ {result['count']} real FDA recall records imported. Welcome to LabVault!")
-            st.rerun()
-        else:
-            hint = ("Use **🔄 Import FDA Data** in the sidebar to try again."
-                    if st.session_state.user["role"] == "admin"
-                    else "Ask an administrator to import the data.")
-            st.error(f"Could not import FDA data: {result['error']}. {hint}")
 
-    # Demo data must never be mistaken for real QC records (audit C4).
-    simulated = count_simulated()
-    if simulated["samples"] or simulated["results"]:
-        st.info(
-            f"🧪 **Demo data:** {simulated['samples']} samples and {simulated['results']} "
-            "test results here are **simulated**: real FDA recall records with invented "
-            "lot numbers, assignments and lab results. They are marked **SIMULATED** "
-            "and must not be used as real QC data."
-        )
+def refresh_account():
+    """
+    Re-read the signed-in account on every rerun, so an admin disabling it
+    or changing its role applies at the user's next click (ADR 0017).
+    """
+    username = st.session_state.user["username"]
+    account = session_account(username)
+    if account is None or not account["active"]:
+        services.log_event(username, "LOGOUT", "Auth", username,
+                           "Signed out: account disabled")
+        st.session_state.logged_in = False
+        st.session_state.user = None
+        st.session_state.account_disabled = True
+    else:
+        st.session_state.user = account
 
-    route()
+
+def sign_out_button():
+    if st.button("Sign Out", width="stretch"):
+        services.sign_out(st.session_state.user["username"])
+        st.session_state.logged_in = False
+        st.session_state.user = None
+        st.rerun()
+
+
+def show_forced_password_change():
+    """A password set by an admin must be replaced before anything else."""
+    from views.account import password_form
+    st.markdown("#### Choose a new password")
+    st.info("An administrator set a temporary password for your account. "
+            "Choose your own password to continue.")
+    password_form(st.session_state.user, forced=True)
+    with st.sidebar:
+        sign_out_button()
+
+
+def main():
+    if st.session_state.logged_in:
+        end_idle_session()
+    if st.session_state.logged_in:
+        refresh_account()
+
+    if not st.session_state.logged_in:
+        # Not logged in yet — show the login screen and stop here
+        show_login()
+    elif st.session_state.user["must_change_password"]:
+        show_forced_password_change()
+    else:
+        page = navigation()
+        show_sidebar()
+
+        # On the very first login, if the DB is completely empty, kick off
+        # the FDA import automatically so the user sees real data right away
+        # instead of a blank dashboard. It is attempted once per session; with
+        # only_if_empty=True, a session that loses the race to another one's
+        # import becomes a no-op instead of importing a second batch.
+        # Demo instances only: production starts empty (ADR 0026).
+        if (demo_mode() and not st.session_state.auto_import_attempted
+                and not sample_exists()):
+            st.session_state.auto_import_attempted = True
+            with st.spinner("🔬 First launch — importing real FDA pharmaceutical data..."):
+                result = services.import_fda(limit=100, only_if_empty=True,
+                                             user=st.session_state.user["username"])
+            if result["success"]:
+                st.success(f"✅ {result['count']} real FDA recall records imported. Welcome to LabVault!")
+                st.rerun()
+            else:
+                hint = ("Use **🔄 Import FDA Data** in the sidebar to try again."
+                        if st.session_state.user["role"] == ROLE_ADMIN
+                        else "Ask an administrator to import the data.")
+                st.error(f"Could not import FDA data: {result['error']}. {hint}")
+
+        # Demo data must never be mistaken for real QC records (audit C4).
+        simulated = count_simulated()
+        if simulated["samples"] or simulated["results"]:
+            st.info(
+                f"🧪 **Demo data:** {simulated['samples']} samples and {simulated['results']} "
+                "test results here are **simulated**: real FDA recall records with invented "
+                "lot numbers, assignments and lab results. They are marked **SIMULATED** "
+                "and must not be used as real QC data."
+            )
+
+        page.run()
+
+
+# Anything unexpected below shows a plain message with a reference; the
+# traceback goes to the log under that reference (audit M8, ADR 0021).
+# st.rerun() and st.stop() raise BaseException subclasses, so they pass through.
+try:
+    main()
+except Exception:
+    user = st.session_state.get("user") or {}
+    show_error("Something went wrong on this page.", user=user.get("username"))

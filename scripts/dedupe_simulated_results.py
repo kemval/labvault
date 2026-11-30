@@ -19,7 +19,7 @@ import argparse
 import os
 import sqlite3
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from seed import SIMULATOR_NOTES  # noqa: E402  (single source of the note patterns)
@@ -61,6 +61,13 @@ def main(argv=None):
                 print("Dry run — nothing deleted. Re-run with --apply --user <name> to delete.")
             return 0
 
+        # The audit trail references users (migration 3), so the name must be
+        # a real account. Checked before the backup so a typo costs nothing.
+        if not conn.execute("SELECT 1 FROM users WHERE username = ?", (args.user,)).fetchone():
+            print(f"error: --user {args.user!r} is not an account in this database",
+                  file=sys.stderr)
+            return 2
+
         backup_path = backup_database(args.db_path, keep=0)  # verified; prune nothing
         print(f"Backup written to {backup_path}")
 
@@ -70,7 +77,7 @@ def main(argv=None):
                 INSERT INTO audit_trail (timestamp, user, action, module, target_id, detail)
                 VALUES (?, ?, ?, ?, ?, ?)
             """, (
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"), args.user,
+                datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), args.user,
                 "RESULTS_DEDUPLICATED", "Maintenance", "bulk",
                 f"Removed {len(dupes)} duplicate simulated test results created by "
                 f"repeated FDA imports (audit C5). Backup: {backup_path}",

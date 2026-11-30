@@ -3,214 +3,236 @@ pages/test_results.py — Log and view test results, OOS flagging
 """
 
 import streamlit as st
+from domain import (is_admin, OUTCOMES, QUALITATIVE_TESTS, RESULT_OOS, RESULT_PASS, RESULT_STATUSES,
+                    INVESTIGATION_CLOSED, REVIEW_AWAITING, SIGNATURE_MEANING_TEXT, STATUS_IN_PROGRESS,
+                    TEST_TYPES, allowed_meanings, result_entry_error, review_error)
 import pandas as pd
 from datetime import date
-from db import get_all_samples, get_results_for_sample, insert_test_result, log_action
-from views.ui import simulated_text, SIMULATED_LABEL
+from db import (find_results, get_all_specifications, get_loggable_samples,
+                get_results_awaiting_review, sample_exists)
+import services
+from views.ui import how_to_add_samples, signature_text, simulated_text, SIMULATED_LABEL, page_header
 
 
-TEST_TYPES = [
-    "Potency (% Label Claim)",
-    "Dissolution (60 min)",
-    "pH",
-    "Sterility / Microbial Count",
-    "Visible Particulates",
-    "Water Content (%)",
-    "Hardness (N)",
-    "Friability (%)",
-    "Disintegration Time (min)",
-    "Label Review",
-    "Other",
-]
-
-UNIT_OPTIONS = ["%", "pH", "CFU/mL", "CFU/g", "particles/container",
-                "N", "min", "mg", "N/A", "other"]
+def _fmt(value):
+    return "—" if value is None else f"{value:g}"
 
 
-# Tests whose result is a judgement, not a number.
-QUALITATIVE_TESTS = {"Label Review"}
-# Tests that may be recorded either way.
-FLEXIBLE_TESTS = {"Other"}
-
-OUTCOME_OPTIONS = ["—", "Pass", "Fail"]
+RESULTS_PAGE_SIZE = 100
 
 
-def determine_status(value, spec_min, spec_max):
-    if value is None:
-        return "Fail (OOS)"
-    if spec_min is not None and value < spec_min:
-        return "Fail (OOS)"
-    if spec_max is not None and value > spec_max:
-        return "Fail (OOS)"
-    return "Pass"
+def _log_result_tab(user):
+    # Only In Progress samples assigned to this user (any, for admins),
+    # selected in SQL; services.record_result enforces the same rule (ADR 0011).
+    candidates = get_loggable_samples(None if is_admin(user) else user["username"])
+    open_samples = {
+        f"{s['sample_id']} — {s['product_name'][:50]}"
+        + (f" ({SIMULATED_LABEL})" if s.get("is_simulated") else ""): s
+        for s in candidates if result_entry_error(user, s) is None}
+    if not open_samples:
+        st.info("No samples are open for results. Results can be logged on "
+                "**In Progress** samples assigned to you — start one in Sample Tracking.")
+        return
+
+    st.markdown("#### New Test Result Entry")
+    # Outside the form so the specification shown follows the selection.
+    c1, c2 = st.columns(2)
+    sample = open_samples[c1.selectbox("Select Sample *", list(open_samples), key="result_sample")]
+    test_name = c2.selectbox("Test Name *", TEST_TYPES, key="result_test")
+    qualitative = test_name in QUALITATIVE_TESTS
+
+    if qualitative:
+        st.caption(f"{test_name} is a pass/fail test — record the outcome.")
+    else:
+        spec = next((x for x in get_all_specifications()
+                     if x["sample_type"] == sample["sample_type"]
+                     and x["test_name"] == test_name), None)
+        if spec is None:
+            st.warning(f"No specification is defined for **{test_name}** on "
+                       f"**{sample['sample_type']}** samples, so this result can't be logged. "
+                       "Ask an admin to add one on the Specifications page.")
+            return
+        st.info(f"Specification v{spec['version']} ({sample['sample_type']}): "
+                f"{_fmt(spec['spec_min'])} to {_fmt(spec['spec_max'])} {spec['unit']} — "
+                "set by QA, not editable here.")
+
+    with st.form("result_form", clear_on_submit=True):
+        f1, f2 = st.columns(2)
+        if qualitative:
+            outcome = f1.selectbox("Outcome *", ["—", *OUTCOMES])
+            result_value = None
+        else:
+            result_value = f1.number_input(f"Result Value * ({spec['unit']})", value=None,
+                                           format="%.2f")
+            outcome = "—"
+        tested_at = f2.date_input("Test Date", value=date.today())
+        notes = st.text_area("Notes / Observations",
+                             placeholder="e.g. Sample appeared discolored prior to testing...")
+        submitted = st.form_submit_button("Submit Result", type="primary",
+                                          use_container_width=True)
+
+    if submitted:
+        # The service looks up the specification again and decides the status.
+        try:
+            saved = services.record_result({
+                "sample_id":    sample["sample_id"],
+                "test_name":    test_name,
+                "result_value": result_value,
+                "outcome":      None if outcome == "—" else outcome,
+                "tested_at":    tested_at.strftime("%Y-%m-%d"),
+                "notes":        notes,
+            }, user["username"])
+        except services.ServiceError as e:
+            st.error(str(e))
+            st.warning("Nothing was saved.")
+            return
+
+        if saved["status"] == RESULT_OOS:
+            st.error(f"🚨 OOS RESULT: {test_name} = {saved['shown']} — outside specification. "
+                     f"OOS investigation #{saved['investigation_id']} was opened; the result "
+                     "can be signed once an admin closes it.")
+        else:
+            st.success(f"✅ Result logged: {test_name} = {saved['shown']} — **{saved['status']}**")
 
 
-def evaluate_result(test_name, value, spec_min, spec_max, outcome):
-    """
-    Validate a result entry and decide its status.
-    None means "not entered" for value, limits and outcome — 0 is a real
-    number. Returns (status, errors); status is None when errors is non-empty.
-    """
-    is_qualitative = test_name in QUALITATIVE_TESTS or (
-        test_name in FLEXIBLE_TESTS and value is None and outcome is not None)
+def _review_text(r):
+    if not r.get("review"):
+        # Only results on In Progress samples can still be signed; others
+        # (e.g. completed before e-signatures existed) stay unreviewed.
+        if r["sample_status"] != STATUS_IN_PROGRESS:
+            return "Not reviewed"
+        if r["status"] == RESULT_OOS and r.get("investigation_status") != INVESTIGATION_CLOSED:
+            return f"Awaiting investigation #{r['investigation_id']}"
+        return REVIEW_AWAITING
+    return signature_text(r)
 
-    if is_qualitative:
-        errors = []
-        if outcome is None:
-            errors.append(f"{test_name} is a pass/fail test — choose a Qualitative Outcome.")
-        if value is not None or spec_min is not None or spec_max is not None:
-            errors.append(f"{test_name} is a pass/fail test — leave Result Value "
-                          "and the spec limits blank.")
-        if errors:
-            return None, errors
-        return ("Pass" if outcome == "Pass" else "Fail (OOS)"), []
 
-    errors = []
-    if outcome is not None:
-        errors.append("Qualitative Outcome only applies to pass/fail tests — "
-                      "set it to “—” for a numeric result.")
-    if value is None:
-        errors.append("Result Value is required.")
-    if spec_min is None and spec_max is None:
-        errors.append("Enter at least one spec limit — a numeric result can't be "
-                      "judged without one.")
-    if spec_min is not None and spec_max is not None and spec_min > spec_max:
-        errors.append("Spec Minimum can't be greater than Spec Maximum.")
-    if errors:
-        return None, errors
-    return determine_status(value, spec_min, spec_max), []
+def _review_tab(user):
+    """Second-person review with e-signature (ADR 0014)."""
+    if "review_signed" in st.session_state:
+        st.success(st.session_state.pop("review_signed"))
+    awaiting = get_results_awaiting_review()
+    queue = [r for r in awaiting if review_error(user, r) is None]
+    own = sum(r["tested_by"] == user["username"] for r in awaiting)
+    if own:
+        st.caption(f"{own} result(s) you logged are awaiting someone else's review.")
+    investigating = sum(not allowed_meanings(r) for r in awaiting)
+    if investigating:
+        st.caption(f"{investigating} OOS result(s) wait for their investigation to be closed "
+                   "(OOS Investigations page) before they can be signed.")
+    if not queue:
+        st.info("Nothing for you to review. Results on In Progress samples appear here "
+                "once logged — except your own, which need a second person.")
+        return
+
+    labels = {f"#{r['id']} · {r['sample_id']} · {r['test_name']} · {r['status']} "
+              f"(by {r['tested_by']})": r for r in queue}
+    r = labels[st.selectbox("Result to review", list(labels), key="review_result")]
+    shown = (f"{_fmt(r['result_value'])} {r['result_unit']}" if r["result_value"] is not None
+             else "pass/fail outcome")
+    limits = ("" if r["spec_min"] is None and r["spec_max"] is None
+              else f" · spec {_fmt(r['spec_min'])} to {_fmt(r['spec_max'])}")
+    meanings = allowed_meanings(r)
+    if r["status"] == RESULT_OOS:
+        st.warning(f"OOS result — investigation #{r['investigation_id']} concluded "
+                   f"“{r['conclusion']}”, so it can only be signed as {meanings[0]}.")
+    st.markdown(f"**{r['product_name'][:60]}** ({r['sample_type']}) — {r['test_name']}: "
+                f"**{shown}**{limits} → **{r['status']}**  \n"
+                f"Tested by {r['tested_by']} on {r['tested_at']}"
+                + (f" · Notes: {r['notes']}" if r.get("notes") else ""))
+
+    with st.form("review_form", clear_on_submit=True):
+        meaning = st.radio("Meaning of your signature *", meanings, index=None,
+                           format_func=SIGNATURE_MEANING_TEXT.get)
+        reason = st.text_input("Reason (required to reject)")
+        password = st.text_input("Your password *", type="password")
+        st.caption(f"Signing as **{user['username']}**. Your name, the meaning and the time "
+                   "are recorded permanently with the result.")
+        submitted = st.form_submit_button("Sign", type="primary")
+
+    if submitted:
+        if meaning is None:
+            st.error("Choose the meaning of your signature.")
+            return
+        try:
+            saved = services.sign_result(r["id"], user["username"], password, meaning, reason)
+        except services.ServiceError as e:
+            st.error(str(e))
+            return
+        st.session_state.review_signed = (
+            f"Signed result #{r['id']}: {meaning} ({saved['signed_at']} UTC).")
+        st.rerun()
+
+
+def _all_results_tab():
+    """Every result, newest first, one page at a time from a single JOIN query (audit M1)."""
+    st.markdown("#### All Test Results")
+    c1, c2 = st.columns([2, 1])
+    filter_status = c1.selectbox("Filter", ["All", *RESULT_STATUSES], key="results_filter",
+                                 on_change=lambda: st.session_state.update(results_page=1))
+    status = None if filter_status == "All" else filter_status
+    total = find_results(status, limit=0)[1]
+    if not total:
+        st.info("No results found.")
+        return
+    pages = -(-total // RESULTS_PAGE_SIZE)
+    page = min(st.session_state.get("results_page", 1), pages)
+    st.session_state["results_page"] = page
+    if pages > 1:
+        c2.number_input(f"Page (of {pages:,})", min_value=1, max_value=pages, step=1,
+                        key="results_page")
+    found, total = find_results(status, limit=RESULTS_PAGE_SIZE,
+                                offset=(page - 1) * RESULTS_PAGE_SIZE)
+    first = (page - 1) * RESULTS_PAGE_SIZE + 1
+    st.caption(f"{total:,} result(s) · showing {first:,}–{first + len(found) - 1:,}")
+
+    for r in found:
+        r["review_text"] = _review_text(r)
+        r["product_name"] = r["product_name"][:50]
+    df = pd.DataFrame(found)[[
+        "sample_id", "product_name", "test_name",
+        "result_value", "result_unit", "spec_min", "spec_max",
+        "status", "review_text", "spec_version", "tested_by", "tested_at", "is_simulated"
+    ]]
+    df["is_simulated"] = df["is_simulated"].map(simulated_text)
+    # Which specification version judged the result; older results keep
+    # the limits typed at the time (ADR 0012).
+    df["spec_version"] = df["spec_version"].map(
+        lambda v: "as recorded" if pd.isna(v) else f"v{int(v)}")
+    df.columns = [
+        "Sample ID", "Product", "Test",
+        "Result", "Unit", "Spec Min", "Spec Max",
+        "Status", "Review", "Spec", "Tested By", "Date", "Simulated"
+    ]
+
+    def color_status(val):
+        if val == RESULT_OOS:
+            return "background-color: #fce4ec; color: #c62828; font-weight: 600"
+        elif val == RESULT_PASS:
+            return "background-color: #e8f5e9; color: #2e7d32; font-weight: 600"
+        return ""
+
+    styled = df.style.map(color_status, subset=["Status"])
+    st.dataframe(styled, width="stretch", hide_index=True)
 
 
 def show():
-    st.markdown("""
-        <div class="lv-header">
-            <div><h1>📋 Test Results</h1>
-            <span>Log laboratory test results and review Out-of-Spec findings</span></div>
-        </div>
-    """, unsafe_allow_html=True)
+    page_header("📋 Test Results", "Log results, review and sign them, and see Out-of-Spec findings")
 
-    user    = st.session_state.user
-    samples = get_all_samples()
-
-    if not samples:
-        st.info("No samples in the system yet. Import FDA data or register a sample first.")
+    user = st.session_state.user
+    if not sample_exists():
+        st.info(f"No samples in the system yet. {how_to_add_samples()}")
         return
 
-    tab_log, tab_view = st.tabs(["📝 Log New Result", "📊 View All Results"])
-
-    # ── LOG NEW RESULT ────────────────────────────────────────
+    tab_log, tab_review, tab_view = st.tabs(
+        ["📝 Log New Result", "✍️ Review", "📊 View All Results"])
     with tab_log:
-        sample_options = {
-            f"{s['sample_id']} — {s['product_name'][:50]}"
-            + (f" ({SIMULATED_LABEL})" if s.get("is_simulated") else ""): s["sample_id"]
-            for s in samples}
-
-        with st.form("result_form", clear_on_submit=True):
-            st.markdown("#### New Test Result Entry")
-
-            selected_label = st.selectbox("Select Sample *", list(sample_options.keys()))
-            sample_id      = sample_options[selected_label]
-
-            # Blank fields mean "not entered" (None) — 0 is a valid value or limit.
-            c1, c2 = st.columns(2)
-            with c1:
-                test_name    = st.selectbox("Test Name *", TEST_TYPES)
-                result_value = st.number_input("Result Value", value=None, format="%.2f",
-                                               placeholder="Required for numeric tests")
-                result_unit  = st.selectbox("Unit", UNIT_OPTIONS)
-                outcome      = st.selectbox("Qualitative Outcome", OUTCOME_OPTIONS,
-                                            help="Pass/fail tests only (e.g. Label Review). "
-                                                 "Leave at “—” for numeric results.")
-            with c2:
-                spec_min  = st.number_input("Spec Minimum", value=None, format="%.2f",
-                                            placeholder="Blank = no lower limit")
-                spec_max  = st.number_input("Spec Maximum", value=None, format="%.2f",
-                                            placeholder="Blank = no upper limit")
-                tested_at = st.date_input("Test Date", value=date.today())
-
-            notes = st.text_area("Notes / Observations", placeholder="e.g. Sample appeared discolored prior to testing...")
-
-            submitted = st.form_submit_button("Submit Result", type="primary", use_container_width=True)
-
-        if submitted:
-            outcome_value = None if outcome == "—" else outcome
-            status, errors = evaluate_result(test_name, result_value, spec_min, spec_max,
-                                             outcome_value)
-            if errors:
-                for err in errors:
-                    st.error(err)
-                st.warning("Nothing was saved.")
-                return
-
-            if result_value is None:
-                result_text, result_unit = outcome_value, "N/A"
-                spec_text = "pass/fail"
-            else:
-                result_text = f"{result_value} {result_unit}"
-                lo = "—" if spec_min is None else spec_min
-                hi = "—" if spec_max is None else spec_max
-                spec_text = f"spec {lo} to {hi}"
-
-            insert_test_result({
-                "sample_id":    sample_id,
-                "test_name":    test_name,
-                "result_value": result_value,
-                "result_unit":  result_unit,
-                "spec_min":     spec_min,
-                "spec_max":     spec_max,
-                "status":       status,
-                "tested_by":    user["username"],
-                "tested_at":    tested_at.strftime("%Y-%m-%d"),
-                "notes":        notes,
-            })
-
-            log_action(user["username"], "RESULT_LOGGED", "Test Results",
-                       sample_id, f"{test_name}: {result_text} ({spec_text}) → {status}")
-
-            if status == "Fail (OOS)":
-                st.error(f"🚨 OOS RESULT: {test_name} = {result_text} — Outside specification. Deviation review required.")
-            else:
-                st.success(f"✅ Result logged: {test_name} = {result_text} — **{status}**")
-
-    # ── VIEW ALL RESULTS ──────────────────────────────────────
+        _log_result_tab(user)
+    with tab_review:
+        _review_tab(user)
     with tab_view:
-        st.markdown("#### All Test Results")
+        _all_results_tab()
 
-        filter_status = st.selectbox("Filter", ["All", "Pass", "Fail (OOS)"])
 
-        # Gather all results across all samples
-        all_results = []
-        for s in samples:
-            for r in get_results_for_sample(s["sample_id"]):
-                r["product_name"] = s["product_name"][:50]
-                all_results.append(r)
-
-        if filter_status != "All":
-            all_results = [r for r in all_results if r["status"] == filter_status]
-
-        if not all_results:
-            st.info("No results found.")
-            return
-
-        df = pd.DataFrame(all_results)[[
-            "sample_id", "product_name", "test_name",
-            "result_value", "result_unit", "spec_min", "spec_max",
-            "status", "tested_by", "tested_at", "is_simulated"
-        ]]
-        df["is_simulated"] = df["is_simulated"].map(simulated_text)
-        df.columns = [
-            "Sample ID", "Product", "Test",
-            "Result", "Unit", "Spec Min", "Spec Max",
-            "Status", "Tested By", "Date", "Simulated"
-        ]
-
-        # Color OOS rows
-        def color_status(val):
-            if val == "Fail (OOS)":
-                return "background-color: #fce4ec; color: #c62828; font-weight: 600"
-            elif val == "Pass":
-                return "background-color: #e8f5e9; color: #2e7d32; font-weight: 600"
-            return ""
-
-        styled = df.style.map(color_status, subset=["Status"])
-        st.dataframe(styled, use_container_width=True, hide_index=True)
+if __name__ == "__main__":     # run as a page by st.navigation (views/navigation.py)
+    show()

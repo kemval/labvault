@@ -23,7 +23,10 @@ were also re-created on every restart.
    to production by accident.
 5. No forced password change on first login: the operator chooses the initial
    admin password, so it is not a shared default. User management and
-   password changes are roadmap item 3.6.
+   password changes arrived with roadmap item 3.6 (ADR 0017).
+
+## Later
+- ADR 0026 (roadmap 5.4): secure mode also refuses a database containing simulated data, the FDA simulator is demo-only, and the production image can't run in demo mode.
 
 ## Consequences
 - The public demo must set `LABVAULT_DEMO_MODE = "true"` in its Streamlit
@@ -31,4 +34,5 @@ were also re-created on every restart.
 - An existing local `labvault.db` (which contains the demo users) only starts
   in demo mode. Use a fresh database for a secure deployment.
 - Password hashing is still unsalted SHA-256 (audit H6, roadmap 4.1), so the
-  admin password must not be reused elsewhere.
+  admin password must not be reused elsewhere. *(Resolved by ADR 0013: salted
+  scrypt, lockout and idle timeout.)*

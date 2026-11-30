@@ -4,9 +4,10 @@ import io
 import openpyxl
 import pytest
 
-import seed
+import domain
+import services
 from fake_fda import record, serve
-from test_app_login import login, run_app  # samples always exist here, so no auto-import
+from test_app_login import go, login, run_app  # samples always exist here, so no auto-import
 
 
 def sample(sample_id, source, **extra):
@@ -40,30 +41,32 @@ def rows(db, sql):
 # ── migration 1 on a pre-existing database ─────────────────────────────────
 
 def test_migration_flags_existing_demo_data_only(tmp_path, monkeypatch):
-    import db
-    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "old.db"))
-    monkeypatch.setattr(db, "MIGRATIONS", [])
-    db.init_db()                                   # baseline schema, version 0
-    db.insert_sample(sample("D-1", "FDA"))
-    db.insert_test_result(result("D-1", "Within specification."))            # simulator
-    db.insert_test_result(result("D-1", "Retest by analyst B, new column"))  # hand-logged
-    db.insert_sample(sample("M-1", "Manual"))
-    db.insert_test_result(result("M-1", "Within specification."))            # real sample
-    monkeypatch.undo()
-    monkeypatch.setattr(db, "DB_PATH", str(tmp_path / "old.db"))
+    from repo import core, schema, users
+    from conftest import insert_legacy_result as insert_test_result
+    from repo.samples import insert_sample
+    monkeypatch.setattr(core, "DB_PATH", str(tmp_path / "old.db"))
+    with monkeypatch.context() as m:
+        m.setattr(schema, "MIGRATIONS", [])
+        schema.init_db()                           # baseline schema, version 0
+        users.seed_users(demo=True)                # samples/results name kembly
+        insert_sample(sample("D-1", "FDA"))
+        insert_test_result(result("D-1", "Within specification."))            # simulator
+        insert_test_result(result("D-1", "Retest by analyst B, new column"))  # hand-logged
+        insert_sample(sample("M-1", "Manual"))
+        insert_test_result(result("M-1", "Within specification."))            # real sample
 
-    db.apply_migrations()
+    schema.apply_migrations()
 
-    flags = {r["sample_id"]: r["is_simulated"] for r in rows(db, "SELECT * FROM samples")}
+    flags = {r["sample_id"]: r["is_simulated"] for r in rows(core, "SELECT * FROM samples")}
     assert flags == {"D-1": 1, "M-1": 0}
     res = {r["notes"] + "|" + r["sample_id"]: r["is_simulated"]
-           for r in rows(db, "SELECT * FROM test_results")}
+           for r in rows(core, "SELECT * FROM test_results")}
     assert res == {"Within specification.|D-1": 1,
                    "Retest by analyst B, new column|D-1": 0,
                    "Within specification.|M-1": 0}
-    [audit] = rows(db, "SELECT * FROM audit_trail WHERE action = 'SCHEMA_MIGRATED'")
+    [audit] = rows(core, "SELECT * FROM audit_trail WHERE action = 'SCHEMA_MIGRATED'")
     assert "1 FDA-imported samples and 1 simulator-generated" in audit["detail"]
-    assert db.schema_version(db.get_conn()) == len(db.MIGRATIONS)
+    assert schema.schema_version(core.get_conn()) == len(schema.MIGRATIONS)
 
 
 def test_migration_on_empty_database_writes_no_audit(fresh_db):
@@ -74,21 +77,21 @@ def test_migration_on_empty_database_writes_no_audit(fresh_db):
 
 def test_new_imports_are_flagged_and_attributed_to_simulator(fresh_db, monkeypatch):
     serve(monkeypatch, [record(1), record(2, reason="Superpotent drug")])
-    seed.seed_from_fda(limit=2)
+    services.import_fda(limit=2)
 
     assert {r["is_simulated"] for r in rows(fresh_db, "SELECT * FROM samples")} == {1}
     results = rows(fresh_db, "SELECT * FROM test_results")
     assert results and {r["is_simulated"] for r in results} == {1}
-    assert {r["tested_by"] for r in results} == {seed.SIMULATOR_USER}
+    assert {r["tested_by"] for r in results} == {domain.SIMULATOR_USER}
     assert all("SIMULATED" in r["notes"] for r in rows(fresh_db, "SELECT * FROM samples"))
 
 
-def test_manually_registered_data_is_real(fresh_db):
-    fresh_db.insert_sample(sample("M-1", "Manual"))
-    fresh_db.insert_test_result(result("M-1", "ok"))
-    assert rows(fresh_db, "SELECT is_simulated FROM samples") == [{"is_simulated": 0}]
-    assert rows(fresh_db, "SELECT is_simulated FROM test_results") == [{"is_simulated": 0}]
-    assert fresh_db.count_simulated() == {"samples": 0, "results": 0}
+def test_manually_registered_data_is_real(lab_db):
+    lab_db.insert_sample(sample("M-1", "Manual"))
+    lab_db.insert_test_result(result("M-1", "ok"))
+    assert rows(lab_db, "SELECT is_simulated FROM samples") == [{"is_simulated": 0}]
+    assert rows(lab_db, "SELECT is_simulated FROM test_results") == [{"is_simulated": 0}]
+    assert lab_db.count_simulated() == {"samples": 0, "results": 0}
 
 
 # ── UI ──────────────────────────────────────────────────────────────────────
@@ -98,7 +101,7 @@ def mixed_app(fresh_db, settings, monkeypatch):
     settings(demo="true")
     fresh_db.seed_users(demo=True)
     serve(monkeypatch, [record(1)])
-    seed.seed_from_fda(limit=1)                       # D-0001-2024, simulated
+    services.import_fda(limit=1)                       # D-0001-2024, simulated
     fresh_db.insert_sample(sample("M-1", "Manual"))   # real
     return login(run_app(), "admin", "admin123")
 
@@ -123,24 +126,25 @@ def test_dashboard_badges_only_simulated_samples(mixed_app):
 
 
 def test_tracking_labels_simulated_samples(mixed_app):
-    mixed_app.sidebar.radio[0].set_value("🔬  Sample Tracking").run()
+    go(mixed_app, "Sample Tracking")
     assert not mixed_app.exception, mixed_app.exception
-    labels = {e.label for e in mixed_app.expander}
-    assert any("D-0001-2024" in l and "SIMULATED" in l for l in labels)
-    assert any("M-1" in l and "SIMULATED" not in l for l in labels)
+    table = mixed_app.dataframe[0].value.set_index("Sample ID")["Simulated"]
+    assert (table["D-0001-2024"], table["M-1"]) == ("Yes", "No")
+    mixed_app.selectbox(key="trk_open").set_value("D-0001-2024").run()
+    assert any("SIMULATED" in h.value for h in mixed_app.subheader)
 
 
 # ── reports ─────────────────────────────────────────────────────────────────
 
-def test_excel_marks_simulated_rows(fresh_db, monkeypatch):
+def test_excel_marks_simulated_rows(lab_db, monkeypatch):
     from views.reports import build_excel
     serve(monkeypatch, [record(1)])
-    seed.seed_from_fda(limit=1)
-    fresh_db.insert_sample(sample("M-1", "Manual"))
-    fresh_db.insert_test_result(result("M-1", "ok"))
+    services.import_fda(limit=1)
+    lab_db.insert_sample(sample("M-1", "Manual"))
+    lab_db.insert_test_result(result("M-1", "ok"))
 
     wb = openpyxl.load_workbook(io.BytesIO(build_excel(
-        fresh_db.get_all_samples(), fresh_db.get_all_results())))
+        *lab_db.get_report_rows())))
 
     for name in ("Samples", "Test Results"):
         ws = wb[name]
@@ -152,14 +156,14 @@ def test_excel_marks_simulated_rows(fresh_db, monkeypatch):
         assert by_id["D-0001-2024"] == {"Yes"} and by_id["M-1"] == {"No"}, name
 
 
-def test_pdf_states_simulated_counts(fresh_db, monkeypatch):
+def test_pdf_states_simulated_counts(lab_db, monkeypatch):
     from reportlab import rl_config
     from views.reports import build_pdf
     monkeypatch.setattr(rl_config, "pageCompression", 0)
     serve(monkeypatch, [record(1)])
-    seed.seed_from_fda(limit=1)
+    services.import_fda(limit=1)
 
-    pdf = build_pdf(fresh_db.get_all_samples(), fresh_db.get_all_results())
+    pdf = build_pdf(*lab_db.get_report_rows())
 
     assert b"Contains simulated demo data" in pdf
     assert b"D-0001-2024 *" in pdf
