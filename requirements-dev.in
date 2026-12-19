@@ -4,6 +4,6 @@
 -c requirements.txt
 -r requirements.in
 pytest>=8
-ruff>=0.17
+ruff>=0.17.7
 pip-audit>=2.10
-uv>=0.9
+uv>=0.13.16
